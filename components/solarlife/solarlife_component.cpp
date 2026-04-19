@@ -229,7 +229,7 @@ void SolarlifeComponent::parse_response_(const uint8_t *data, uint16_t len) {
             if (!std::isnan(pv) && pv > 0 && !std::isnan(bat) && bat >= 0) {
               it_eff->second->publish_state((bat / pv) * 100.0f);
             } else {
-              it_eff->second->publish_state(NAN);
+              it_eff->second->publish_state(0);
             }
           }
         }
