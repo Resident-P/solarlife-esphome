@@ -1,5 +1,8 @@
 #include "solarlife_component.h"
+#include "esphome/components/esp32_ble_tracker/esp32_ble_tracker.h"
 #include "esphome/core/log.h"
+#include <esp_gattc_api.h>
+#include <esp_err.h>
 
 namespace esphome {
 namespace solarlife {
@@ -7,16 +10,12 @@ namespace solarlife {
 static const char *const TAG = "solarlife";
 
 void SolarlifeComponent::setup() {
-  ESP_LOGI(TAG, "Setting up Solarlife component for %s", this->parent()->address_str().c_str());
+  ESP_LOGI(TAG, "Setting up Solarlife component for %s", this->parent()->address_str());
 }
 
-void SolarlifeComponent::loop() {
-  if (this->connected_ && this->char_write_handle_ != 0) {
-    uint32_t now = millis();
-    if (now - this->last_request_time_ > this->update_interval_ms_) {
-      this->send_request_();
-      this->last_request_time_ = now;
-    }
+void SolarlifeComponent::update() {
+  if (this->connected_ && this->char_write_handle_ != 0 && this->notifications_enabled_) {
+    this->send_request_();
   }
 }
 
@@ -30,50 +29,87 @@ void SolarlifeComponent::gattc_event_handler(esp_gattc_cb_event_t event,
         this->connected_ = true;
       }
       break;
+
     case ESP_GATTC_DISCONNECT_EVT:
       ESP_LOGI(TAG, "Disconnected from MPPT");
       this->connected_ = false;
+      this->notifications_enabled_ = false;
       this->char_write_handle_ = 0;
       this->char_notify_handle_ = 0;
       break;
+
     case ESP_GATTC_SEARCH_CMPL_EVT: {
-      auto *chr = this->parent()->get_characteristic(
+      // Находим характеристику для уведомлений (0xFF01)
+      auto *chr_notify = this->parent()->get_characteristic(
           esp32_ble_tracker::ESPBTUUID::from_raw("0000ff00-0000-1000-8000-00805f9b34fb"),
           esp32_ble_tracker::ESPBTUUID::from_raw("0000ff01-0000-1000-8000-00805f9b34fb"));
-      if (chr) {
-        this->char_notify_handle_ = chr->handle;
-        this->parent()->register_for_notify(chr->handle);
-        ESP_LOGD(TAG, "Registered for notifications on 0xFF01");
+      if (chr_notify) {
+        this->char_notify_handle_ = chr_notify->handle;
+        // Получаем дескриптор CCCD
+        auto *cccd = this->parent()->get_config_descriptor(chr_notify->handle);
+        if (cccd) {
+          uint8_t value[] = {0x01, 0x00};
+          // Прямой вызов ESP-IDF для записи в дескриптор
+          esp_err_t err = esp_ble_gattc_write_char(
+              this->parent()->get_gattc_if(),
+              this->parent()->get_conn_id(),
+              cccd->handle,
+              sizeof(value),
+              value,
+              ESP_GATT_WRITE_TYPE_RSP,
+              ESP_GATT_AUTH_REQ_NONE);
+          if (err == ESP_OK) {
+            this->notifications_enabled_ = true;
+            ESP_LOGD(TAG, "Enabled notifications on 0xFF01 via CCCD (low-level)");
+          } else {
+            ESP_LOGW(TAG, "Failed to enable notifications: %s", esp_err_to_name(err));
+          }
+        } else {
+          ESP_LOGW(TAG, "CCCD descriptor not found for 0xFF01");
+        }
       }
-      chr = this->parent()->get_characteristic(
+
+      // Находим характеристику для записи (0xFF02)
+      auto *chr_write = this->parent()->get_characteristic(
           esp32_ble_tracker::ESPBTUUID::from_raw("0000ff00-0000-1000-8000-00805f9b34fb"),
           esp32_ble_tracker::ESPBTUUID::from_raw("0000ff02-0000-1000-8000-00805f9b34fb"));
-      if (chr) {
-        this->char_write_handle_ = chr->handle;
+      if (chr_write) {
+        this->char_write_handle_ = chr_write->handle;
         ESP_LOGD(TAG, "Found write characteristic 0xFF02");
       }
+
       this->send_request_();
       break;
     }
+
+
     case ESP_GATTC_NOTIFY_EVT:
       if (param->notify.handle == this->char_notify_handle_) {
         this->parse_response_(param->notify.value, param->notify.value_len);
       }
       break;
+
     default:
       break;
   }
 }
 
 void SolarlifeComponent::send_request_() {
-  if (!this->connected_ || this->char_write_handle_ == 0) return;
+  if (!this->connected_ || this->char_write_handle_ == 0)
+    return;
+
   std::vector<uint8_t> cmd = {0x01, 0x04, 0x30, 0x00, 0x00, 0x7C};
   uint16_t crc = crc16_modbus_(cmd.data(), cmd.size());
   cmd.push_back(crc & 0xFF);
   cmd.push_back((crc >> 8) & 0xFF);
-  this->parent()->write_char(this->char_write_handle_, cmd.data(), cmd.size(),
-                             ESP_GATT_WRITE_TYPE_NO_RSP);
-  ESP_LOGD(TAG, "Modbus request sent");
+
+  auto *chr_write = this->parent()->get_characteristic(this->char_write_handle_);
+  if (chr_write) {
+    chr_write->write_value(cmd.data(), cmd.size(), ESP_GATT_WRITE_TYPE_NO_RSP);
+    ESP_LOGD(TAG, "Modbus request sent");
+  } else {
+    ESP_LOGW(TAG, "Write characteristic not found");
+  }
 }
 
 uint16_t SolarlifeComponent::crc16_modbus_(const uint8_t *data, size_t len) {
@@ -92,7 +128,9 @@ uint16_t SolarlifeComponent::crc16_modbus_(const uint8_t *data, size_t len) {
 }
 
 void SolarlifeComponent::parse_response_(const uint8_t *data, uint16_t len) {
-  if (len == 0) return;
+  if (len == 0)
+    return;
+
   std::vector<uint8_t> fragment(data, data + len);
   uint32_t now = millis();
 
@@ -119,7 +157,6 @@ void SolarlifeComponent::parse_response_(const uint8_t *data, uint16_t len) {
         uint8_t *data_ptr = this->buffer_.data() + 3;
         int num_regs = data_len / 2;
 
-        // Парсим все регистры и публикуем значения
         for (int i = 0; i < num_regs; i++) {
           uint16_t reg_addr = 0x3000 + i;
           int16_t raw = (data_ptr[i * 2] << 8) | data_ptr[i * 2 + 1];
@@ -134,7 +171,8 @@ void SolarlifeComponent::parse_response_(const uint8_t *data, uint16_t len) {
             case 0x3045: publish_state_("battery_soc", raw); break;
             case 0x3037: publish_state_("controller_temperature", raw / 100.0f); break;
             case 0x3052: publish_state_("daily_production", raw / 100.0f); break;
-            case 0x3053: case 0x3054: {
+            case 0x3053:
+            case 0x3054: {
               static uint16_t total_hi = 0;
               if (reg_addr == 0x3054) total_hi = raw;
               else if (reg_addr == 0x3053) {
@@ -146,7 +184,7 @@ void SolarlifeComponent::parse_response_(const uint8_t *data, uint16_t len) {
           }
         }
 
-        // Расчёт производных мощностей
+        // Расчёт мощностей
         auto it_bv = sensors_.find("battery_voltage");
         auto it_bc = sensors_.find("battery_current");
         auto it_bp = sensors_.find("battery_power");
@@ -157,7 +195,7 @@ void SolarlifeComponent::parse_response_(const uint8_t *data, uint16_t len) {
             it_bp->second->publish_state(v * c);
           }
         }
-        // Аналогично для PV и Load
+
         auto it_pvv = sensors_.find("pv_voltage");
         auto it_pvc = sensors_.find("pv_current");
         auto it_pvp = sensors_.find("pv_power");
@@ -168,6 +206,7 @@ void SolarlifeComponent::parse_response_(const uint8_t *data, uint16_t len) {
             it_pvp->second->publish_state(v * c);
           }
         }
+
         auto it_lv = sensors_.find("load_voltage");
         auto it_lc = sensors_.find("load_current");
         auto it_lp = sensors_.find("load_power");
@@ -197,7 +236,7 @@ void SolarlifeComponent::parse_response_(const uint8_t *data, uint16_t len) {
 
         ESP_LOGD(TAG, "Data parsed successfully");
       } else {
-        ESP_LOGW(TAG, "CRC mismatch: calc=0x%04X recv=0x%04X", crc_calc, crc_recv);
+        ESP_LOGW(TAG, "CRC mismatch");
       }
 
       this->buffer_.clear();
@@ -206,7 +245,7 @@ void SolarlifeComponent::parse_response_(const uint8_t *data, uint16_t len) {
   }
 
   if (this->expected_length_ > 0 && (now - this->last_fragment_time_) > 1000) {
-    ESP_LOGW(TAG, "Fragment timeout, clearing buffer");
+    ESP_LOGW(TAG, "Fragment timeout");
     this->buffer_.clear();
     this->expected_length_ = 0;
   }

@@ -13,7 +13,7 @@ CONF_UPDATE_INTERVAL = "update_interval"
 
 solarlife_ns = cg.esphome_ns.namespace("solarlife")
 SolarlifeComponent = solarlife_ns.class_(
-    "SolarlifeComponent", ble_client.BLEClientNode, cg.Component
+    "SolarlifeComponent", ble_client.BLEClientNode, cg.PollingComponent
 )
 
 CONFIG_SCHEMA = cv.Schema(
